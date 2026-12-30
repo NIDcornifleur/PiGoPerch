@@ -46,6 +46,19 @@ Les valeurs personnelles ne vont pas dans le script mais dans `~/pigoperch.json`
 
 Toute variable en MAJUSCULES de la section CONFIGURATION du script peut y être remplacée.
 
+### Installation sur un autre ordinateur que BirdNET-Pi
+
+La page peut tourner sur un autre Pi : elle reste alors disponible même si
+BirdNET-Pi ne répond plus. Il faut un accès SSH par clé vers BirdNET-Pi, puis
+ajouter dans `~/pigoperch.json` :
+
+```json
+  "BIRDNET_PI_SSH": "birdnet@192.168.1.50"
+```
+
+Les détections sont recopiées chaque minute (lecture seule sur BirdNET-Pi).
+Après une panne, tout ce qui manquait est rattrapé automatiquement.
+
 ### Clé eBird (pour le badge No50Km)
 
 Obtenir une clé gratuite sur <https://ebird.org/api/keygen>, puis :

@@ -27,11 +27,15 @@ Affichage :
 """
 
 import bisect
+import csv
+import io
 import json
 import os
 import re
+import shlex
 import socket
 import sqlite3
+import subprocess
 import threading
 import time
 import urllib.error
@@ -60,6 +64,16 @@ MQTT_PASS = ""                  # Mot de passe du broker
 # "mqtt" : reçoit les détections de BirdNET-Pi par MQTT (sujets ci-dessous).
 SOURCE_BIRDNET_PI = "base"
 BASE_BIRDNET_PI = os.path.expanduser("~/BirdNET-Pi/scripts/birds.db")
+
+# Si ce programme tourne sur un AUTRE ordinateur que BirdNET-Pi : indiquer ici
+# l'accès SSH par clé au Pi (ex. "birdnet@192.168.1.50"). Les détections sont alors
+# recopiées dans COPIE_BIRDNET_PI, et la page reste disponible même si le Pi ne
+# répond plus. Laisser "" si le programme tourne sur le Pi de BirdNET-Pi.
+BIRDNET_PI_SSH = ""
+BASE_DISTANTE = "BirdNET-Pi/scripts/birds.db"   # Chemin depuis le dossier personnel du Pi
+COPIE_BIRDNET_PI = os.path.expanduser("~/birdnet_pi_copie.db")
+SYNCHRO_SECONDES = 60           # Copie des détections d'hier et d'aujourd'hui
+SYNCHRO_COMPLETE_HEURES = 24    # Copie complète (corrections et suppressions anciennes)
 
 # Sujets (topics) MQTT. Le « # » veut dire « tout ce qui suit ».
 TOPICS_BIRDNET_PI = ["birdpi/#"]    # Utilisé seulement si SOURCE_BIRDNET_PI = "mqtt"
@@ -100,13 +114,17 @@ except OSError:
 except ValueError as _err:
     print("Fichier %s illisible (JSON invalide) : %s" % (FICHIER_REGLAGES, _err))
 
+if BIRDNET_PI_SSH:
+    BASE_BIRDNET_PI = COPIE_BIRDNET_PI
+
 # =====================================================================
 #  État général
 # =====================================================================
 
 verrou = threading.Lock()
 etat = {"connecte": False, "dernier_message": None, "total": 0, "erreur": "",
-        "pi": "", "pi_ok": False}
+        "pi": "", "pi_ok": False,
+        "synchro_ok": False, "synchro": "Première copie de BirdNET-Pi en cours"}
 
 NOMS_COMMUN = ["commonname", "common_name", "comname", "com_name", "species", "espece"]
 NOMS_SCIENT = ["scientificname", "scientific_name", "sciname", "sci_name"]
@@ -224,14 +242,89 @@ def lire_birdnet_pi(jour):
                 conf = None
             sortie.append((t, h, str(nom or sci or "?"), str(sci or ""), conf))
         with verrou:
-            etat["pi_ok"] = True
-            etat["pi"] = "Base BirdNET-Pi lue à %s" % datetime.now().strftime("%H:%M:%S")
+            if BIRDNET_PI_SSH:
+                etat["pi_ok"] = etat["synchro_ok"]
+                etat["pi"] = etat["synchro"]
+            else:
+                etat["pi_ok"] = True
+                etat["pi"] = "Base BirdNET-Pi lue à %s" % datetime.now().strftime("%H:%M:%S")
         return sortie
     except Exception as err:
         with verrou:
             etat["pi_ok"] = False
             etat["pi"] = "Erreur de lecture de la base BirdNET-Pi : %s" % err
         return []
+
+
+def lire_distante(depuis):
+    """Lit par SSH les détections de BirdNET-Pi à partir du jour « depuis » ("" = tout)."""
+    sql = "SELECT Date, Time, Sci_Name, Com_Name, Confidence FROM detections"
+    if depuis:
+        sql += " WHERE Date >= '%s'" % depuis
+    # Le résultat est mis en mémoire sur le Pi avant l'envoi : sa base n'est donc
+    # pas verrouillée pendant le transfert, même si le Wi-Fi est lent.
+    commande = ("x=$(sqlite3 -readonly -csv -cmd '.timeout 10000' %s %s) || exit 3; "
+                "printf '%%s\\nFIN\\n' \"$x\"" % (shlex.quote(BASE_DISTANTE), shlex.quote(sql)))
+    r = subprocess.run(["ssh", "-C", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                        "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3",
+                        BIRDNET_PI_SSH, commande],
+                       stdin=subprocess.DEVNULL, capture_output=True,
+                       timeout=60 if depuis else 600)
+    texte = r.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
+    if r.returncode != 0 or not texte.endswith("\nFIN\n"):
+        detail = r.stderr.decode("utf-8", "replace").strip().splitlines()
+        raise RuntimeError(detail[-1] if detail else "réponse incomplète")
+    return [l for l in csv.reader(io.StringIO(texte[:-len("FIN\n")])) if len(l) == 5]
+
+
+def synchroniser(complete):
+    depuis = "" if complete else (date.today() - timedelta(days=1)).strftime("%Y-%m-%d")
+    lignes = lire_distante(depuis)
+    if complete and not lignes:
+        raise RuntimeError("base distante vide : copie conservée")
+    con = sqlite3.connect(COPIE_BIRDNET_PI, timeout=10)
+    try:
+        with con:   # Tout ou rien : une copie interrompue ne change rien
+            con.execute("CREATE TABLE IF NOT EXISTS detections (Date TEXT, Time TEXT, "
+                        "Sci_Name TEXT, Com_Name TEXT, Confidence REAL)")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_date ON detections (Date, Time)")
+            con.execute("DELETE FROM detections WHERE Date >= ?", (depuis,))
+            con.executemany("INSERT INTO detections VALUES (?, ?, ?, ?, ?)", lignes)
+    finally:
+        con.close()
+    return len(lignes)
+
+
+def travail_synchro():
+    """Fil d'arrière-plan : recopie les détections de BirdNET-Pi par SSH."""
+    derniere_complete = None
+    dernier_succes = "jamais"
+    en_panne = False
+    while True:
+        complete = (derniere_complete is None or
+                    time.monotonic() - derniere_complete > SYNCHRO_COMPLETE_HEURES * 3600 or
+                    en_panne)   # Après une panne : tout reprendre, même une longue absence
+        try:
+            n = synchroniser(complete)
+            if complete:
+                derniere_complete = time.monotonic()
+                print("Copie complète de BirdNET-Pi : %d détections" % n)
+            en_panne = False
+            dernier_succes = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            with verrou:
+                etat["synchro_ok"] = True
+                etat["synchro"] = "BirdNET-Pi copié à %s" % dernier_succes[11:]
+        except Exception as err:
+            if isinstance(err, subprocess.TimeoutExpired):
+                err = "délai dépassé"
+            if not en_panne:
+                print("BirdNET-Pi injoignable :", err)
+            en_panne = True
+            with verrou:
+                etat["synchro_ok"] = False
+                etat["synchro"] = ("BirdNET-Pi injoignable (dernière copie : %s) : %s"
+                                   % (dernier_succes, err))
+        time.sleep(SYNCHRO_SECONDES)
 
 
 def premier_jour_pi():
@@ -1084,7 +1177,10 @@ def main():
     print("Broker MQTT :", MQTT_BROKER, "port", MQTT_PORT,
           "(utilisateur : %s)" % (MQTT_USER if MQTT_USER else "aucun"))
     print("Historique BirdNET-Go et Perch :", BASE_LOCALE)
-    if SOURCE_BIRDNET_PI == "base":
+    if SOURCE_BIRDNET_PI == "base" and BIRDNET_PI_SSH:
+        print("BirdNET-Pi : copie par SSH depuis", BIRDNET_PI_SSH)
+        threading.Thread(target=travail_synchro, daemon=True).start()
+    elif SOURCE_BIRDNET_PI == "base":
         print("BirdNET-Pi : lecture directe de", BASE_BIRDNET_PI)
     else:
         print("BirdNET-Pi : réception par MQTT", TOPICS_BIRDNET_PI)
